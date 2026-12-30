@@ -109,6 +109,13 @@ fn plan_limits() {
         ],
         |t| drop(usage::codex(t, 0)),
     );
+    feed(
+        &[
+            r#"{"id":"acc-1","quota":{"last_updated":1798509273,"quota_groups":[{"display_name":"Gemini Models","buckets":[{"bucket_id":"gemini-weekly","window":"weekly","remaining_fraction":0.915,"reset_time":"2026-12-29T09:38:48Z","observed_at":1798509274298},{"bucket_id":"gemini-5h","window":"5h","remaining_fraction":0.7625,"reset_time":"2026-12-29T06:14:47Z","observed_at":1798509274298}]}]}}"#,
+        ],
+        |t| usage::antigravity_gemini(t, 1_782_290_000).into_iter().for_each(look),
+    );
+    feed(&[r#"{"current_account_id":"a","accounts":[{"id":"a","disabled":false},{"id":"b","banned":true}]}"#], |t| drop(usage::antigravity_account_ids(t)));
 }
 
 #[test]

@@ -217,6 +217,16 @@ pub fn snapshot(h: isize, max: u32) -> Option<Pixels> {
         if !(32..=8192).contains(&width) || !(24..=8192).contains(&height) {
             return None;
         }
+        // The visible frame leaves out the transparent resize border DWM adds around a window.
+        let mut visible = RECT::default();
+        let visible = (DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut visible as *mut _ as _, size_of::<RECT>() as u32).is_ok()
+            && visible.left >= r.left
+            && visible.top >= r.top
+            && visible.right <= r.right
+            && visible.bottom <= r.bottom
+            && visible.right - visible.left >= 16
+            && visible.bottom - visible.top >= 16)
+            .then_some(visible);
         let print: PrintWindowFn = {
             let f = GetProcAddress(GetModuleHandleW(w!("user32.dll")).ok()?, PCSTR(b"PrintWindow\0".as_ptr()))?;
             std::mem::transmute::<unsafe extern "system" fn() -> isize, PrintWindowFn>(f)
@@ -258,7 +268,16 @@ pub fn snapshot(h: isize, max: u32) -> Option<Pixels> {
         let _ = SelectObject(dc, old);
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(dc);
-        let mut p = Pixels { w: width as u32, h: height as u32, bgra: bytes? };
+        let bytes = bytes?;
+        let (x, y, w, h) = visible
+            .map(|q| (q.left - r.left, q.top - r.top, q.right - q.left, q.bottom - q.top))
+            .unwrap_or((0, 0, width, height));
+        let mut cropped = Vec::with_capacity((w * h * 4) as usize);
+        for row in y..y + h {
+            let start = ((row * width + x) * 4) as usize;
+            cropped.extend_from_slice(&bytes[start..start + (w * 4) as usize]);
+        }
+        let mut p = Pixels { w: w as u32, h: h as u32, bgra: cropped };
         if p.w.max(p.h) > max {
             let k = max as f32 / p.w.max(p.h) as f32;
             let (w, h) = (((p.w as f32 * k).round() as u32).max(1), ((p.h as f32 * k).round() as u32).max(1));

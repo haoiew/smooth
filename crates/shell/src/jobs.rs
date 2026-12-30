@@ -571,6 +571,9 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai, fresh: bool) {
         if let Some(home) = &home {
             all.extend(codex(home.join("sessions"), codex_since));
         }
+        if cfg.gemini {
+            all.extend(antigravity_home().and_then(|r| antigravity_gemini(&r)));
+        }
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
@@ -592,12 +595,13 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai, fresh: bool) {
             all.extend(own);
         }
         all = usage::merge(all);
-        // Claude and Codex first, accounts of one service together.
+        // Claude, Codex and Gemini first, accounts of one service together.
         let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
             "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            "gemini" => 2,
+            _ => 3 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         // A slow custom source may have kept this worker alive across an account switch.
         if home.as_ref().and_then(|p| age(&p.join("auth.json"))) == codex_since {
@@ -650,6 +654,30 @@ fn claude_app(f: Dated) -> Option<Plan> {
 }
 fn codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex")))
+}
+fn antigravity_home() -> Option<PathBuf> {
+    std::env::var_os("ANTIGRAVITY_TOOLS_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".antigravity_tools")))
+}
+fn antigravity_gemini(root: &std::path::Path) -> Option<Plan> {
+    let dir = root.join("accounts");
+    if let Ok(text) = std::fs::read_to_string(root.join("accounts.json")) {
+        for id in usage::antigravity_account_ids(&text) {
+            let f = dir.join(format!("{id}.json"));
+            if let Some(plan) = std::fs::read_to_string(&f).ok().and_then(|t| usage::antigravity_gemini(&t, age(&f).unwrap_or(0))) {
+                return Some(plan);
+            }
+        }
+    }
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .filter_map(|f| Some((age(&f)?, f)))
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files.into_iter().find_map(|(at, f)| std::fs::read_to_string(&f).ok().and_then(|t| usage::antigravity_gemini(&t, at)))
 }
 fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};

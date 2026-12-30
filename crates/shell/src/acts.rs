@@ -1,7 +1,7 @@
 //! Doing what was asked for.
 use crate::app::{App, Tick};
 use crate::jobs;
-use crate::overlay::{grows_from, panel_owner, Slot};
+use crate::overlay::{grows_from, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
@@ -23,6 +23,11 @@ pub struct At {
     pub from: Rect,
     pub x: f32,
     pub y: f32,
+}
+
+/// Whether two trigger rectangles belong to the same bar control (even if the pill changed width).
+fn same_anchor(a: Rect, b: Rect) -> bool {
+    (a.cx() - b.cx()).abs() <= a.w.max(b.w) * 0.5 + 8.0
 }
 
 impl App {
@@ -49,16 +54,19 @@ impl App {
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
             Act::Open(w) => {
-                let from = matches!(w, What::Windows(_) | What::Quick(Quick::Tray)).then_some(at.from);
+                let from = match &w {
+                    What::Windows(_) => Some(at.from),
+                    What::Quick(Quick::Tray) if matches!(at.slot, Slot::Bar(_)) => Some(at.from),
+                    _ => None,
+                };
                 self.open(w, Some(at.monitor), from)
             }
             Act::Toggle(w) => {
-                if self.is_open(&w, at.monitor) && !self.soft {
+                let same = self.shown.panel.as_ref().is_some_and(|p| p.monitor == at.monitor && same_anchor(p.from, at.from));
+                if self.is_open(&w, at.monitor) && !self.soft && same {
                     self.close(true)
                 } else {
-                    let from =
-                        (self.st.cfg.bar.floating_panels && panel_owner(&w).is_some() || matches!(w, What::Widget(smooth_core::config::Island::Apps) | What::Quick(Quick::Tray))).then_some(at.from);
-                    self.open(w, Some(at.monitor), from)
+                    self.open(w, Some(at.monitor), Some(at.from))
                 }
             }
             Act::Close => self.close(true),

@@ -59,6 +59,10 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
         return image::load(key, 96).ok();
     }
     // Without an icon in the program Windows would only give a blank one.
-    let own = window.filter(|_| ext == "exe" && !apps::has_icon(key)).and_then(wins::icon);
-    own.or_else(|| apps::icon(key, SIZE.load(Relaxed))).or_else(|| apps::sender_icon(key))
+    let from_window = |enabled: bool| enabled.then_some(window).flatten().and_then(wins::icon);
+    let own = from_window(ext == "exe" && !apps::has_icon(key));
+    own.or_else(|| apps::icon(key, SIZE.load(Relaxed)))
+        .or_else(|| apps::sender_icon(key))
+        // Programs run from a script or an environment often have no registered app entry; their window still knows their icon.
+        .or_else(|| from_window(true))
 }

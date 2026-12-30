@@ -8,6 +8,7 @@ use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::{Color, Palette};
 use smooth_shapes::{rect, Rect};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -37,9 +38,37 @@ pub enum Backdrop {
     Solid,
 }
 
+struct ShadowCache {
+    gfx: Rc<Gfx>,
+    reach: f32,
+    strength: f32,
+    brushes: RefCell<HashMap<u32, CompositionNineGridBrush>>,
+}
+
+impl ShadowCache {
+    fn brush(&self, corner: u32) -> Result<CompositionNineGridBrush> {
+        if let Some(b) = self.brushes.borrow().get(&corner) {
+            return Ok(b.clone());
+        }
+        let reach = self.reach;
+        let corner_f = corner as f32;
+        let inset = reach + corner_f;
+        let n = (inset * 2.0).round() as u32 + 2;
+        let px = shadow_pixels(n, reach, corner_f, self.strength);
+        let layer = self.gfx.layer()?;
+        layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
+        layer.stretch()?;
+        let nine = self.gfx.compositor.CreateNineGridBrush()?;
+        nine.SetInsets(inset)?;
+        nine.SetSource(layer.brush())?;
+        self.brushes.borrow_mut().insert(corner, nine.clone());
+        Ok(nine)
+    }
+}
+
 pub struct GlassStyle {
     pub backdrop: Backdrop,
-    pub shadow: CompositionNineGridBrush,
+    shadows: Rc<ShadowCache>,
     pub shadow_reach: f32,
     /// Blur of glass that lies on other glass; it does not follow the shadow's reach.
     pub frost: f32,
@@ -48,32 +77,133 @@ pub struct GlassStyle {
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, spread: f32) -> Result<GlassStyle> {
         let spread = if spread.is_finite() { spread.clamp(0.5, 2.0) } else { 1.0 };
-        let (reach, corner) = ((34.0 * scale * spread).round().max(1.0), (22.0 * scale).round());
-        let inset = reach + corner;
-        let n = (inset * 2.0) as u32 + 2;
-        let px = shadow_pixels(n, reach, corner, strength);
-        let layer = gfx.layer()?;
-        layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
-        layer.stretch()?;
-        let nine = gfx.compositor.CreateNineGridBrush()?;
-        nine.SetInsets(inset)?;
-        nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, frost: 34.0 * scale * 0.6 })
+        let strength = if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 1.0 };
+        let reach = (34.0 * scale * spread).round().max(1.0);
+        let shadows = Rc::new(ShadowCache { gfx: gfx.clone(), reach, strength, brushes: RefCell::new(HashMap::new()) });
+        Ok(GlassStyle { backdrop, shadows, shadow_reach: reach, frost: 34.0 * scale * 0.6 })
     }
 }
 
+fn gaussian_kernel(sigma: f32) -> Vec<f32> {
+    let r = (sigma * 3.0).ceil() as usize;
+    let mut k = Vec::with_capacity(r + 1);
+    let inv = -0.5 / (sigma * sigma);
+    let mut sum = 0.0f32;
+    for i in 0..=r {
+        let w = ((i * i) as f32 * inv).exp();
+        k.push(w);
+        sum += if i == 0 { w } else { 2.0 * w };
+    }
+    for w in &mut k {
+        *w /= sum;
+    }
+    k
+}
+
+/// Separable 2D Gaussian blur of a 4-way symmetric `m × m` mask (only its top `m/2` rows are stored).
+/// Returns the top-left `(m/2) × (m/2)` quadrant; the other three quadrants are mirror images.
+fn blur_symmetric(mask: &[f32], m: usize, sigma: f32) -> Vec<f32> {
+    let half = m / 2;
+    let k = gaussian_kernel(sigma);
+    let r = k.len() - 1;
+    let mut tmp = vec![0.0f32; half * m];
+    for y in 0..half {
+        let row = y * m;
+        for x in 0..half {
+            let mut acc = mask[row + x] * k[0];
+            for d in 1..=r {
+                let l = if x >= d { mask[row + x - d] } else { 0.0 };
+                let ri = if x + d < m { mask[row + x + d] } else { 0.0 };
+                acc += (l + ri) * k[d];
+            }
+            tmp[row + x] = acc;
+            tmp[row + (m - 1 - x)] = acc;
+        }
+    }
+    let mut quad = vec![0.0f32; half * half];
+    for y in 0..half {
+        for x in 0..half {
+            let mut acc = tmp[y * m + x] * k[0];
+            for d in 1..=r {
+                let t = if y >= d { tmp[(y - d) * m + x] } else { 0.0 };
+                let b = if y + d < m {
+                    let sy = y + d;
+                    let sy = if sy < half { sy } else { m - 1 - sy };
+                    tmp[sy * m + x]
+                } else {
+                    0.0
+                };
+                acc += (t + b) * k[d];
+            }
+            quad[y * half + x] = acc;
+        }
+    }
+    quad
+}
+
 fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
-    let half = n as f32 / 2.0;
-    let edge = half - reach;
-    let mut out = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let (px, py) = ((x as f32 + 0.5 - half).abs(), (y as f32 + 0.5 - half).abs());
-            let (qx, qy) = (px - edge + corner, py - edge + corner);
+    let reach_u = reach.round().max(1.0) as usize;
+    let corner_u = corner.round().max(0.0) as usize;
+    let inset = reach_u + corner_u;
+    let n_u = n as usize;
+    debug_assert_eq!(n_u, inset * 2 + 2);
+
+    let sigma_soft = (reach * 0.30).max(1.0);
+    let sigma_tight = (reach * 0.085).max(1.0);
+    let dy_u = (reach * 0.09).round() as usize;
+
+    // Extra margin keeps the vertical shift in bounds; `pad` keeps opposite corners isolated.
+    let margin = reach_u + dy_u;
+    let pad = (sigma_soft * 1.6).ceil() as usize;
+    let half = margin + corner_u + pad + 1;
+    let m = half * 2;
+    let c = half as f32;
+    let hs = (half - margin) as f32;
+
+    let mut mask = vec![0.0f32; half * m];
+    for y in 0..half {
+        let py = (y as f32 + 0.5 - c).abs();
+        let qy = py - hs + corner;
+        let row = y * m;
+        for x in 0..half {
+            let px = (x as f32 + 0.5 - c).abs();
+            let qx = px - hs + corner;
             let d = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner;
-            // A wide soft fall-off plus a tight contact shadow.
-            let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
-            let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
+            let v = (0.5 - d).clamp(0.0, 1.0);
+            mask[row + x] = v;
+            mask[row + (m - 1 - x)] = v;
+        }
+    }
+
+    let soft_q = blur_symmetric(&mask, m, sigma_soft);
+    let tight_q = blur_symmetric(&mask, m, sigma_tight);
+
+    let sample = |q: &[f32], x: isize, y: isize| -> f32 {
+        if x < 0 || y < 0 || x >= m as isize || y >= m as isize {
+            return 0.0;
+        }
+        let sx = if (x as usize) < half { x as usize } else { m - 1 - x as usize };
+        let sy = if (y as usize) < half { y as usize } else { m - 1 - y as usize };
+        q[sy * half + sx]
+    };
+    let shift = margin - reach_u;
+    let map = |o: usize| -> isize {
+        if o <= inset {
+            (o + shift) as isize
+        } else {
+            (m - 1 - (n_u - 1 - o + shift)) as isize
+        }
+    };
+
+    let mut out = Vec::with_capacity(n_u * n_u * 4);
+    for oy in 0..n_u {
+        let my = map(oy);
+        let my_soft = my - dy_u as isize;
+        for ox in 0..n_u {
+            let mx = map(ox);
+            // Soft ambient elevation shadow (slightly shifted downward) + centered contact shadow.
+            let soft = sample(&soft_q, mx, my_soft) * 0.54;
+            let tight = sample(&tight_q, mx, my) * 0.18;
             let a = ((soft + tight) * strength).clamp(0.0, 1.0);
             out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
         }
@@ -96,6 +226,8 @@ pub struct Glass {
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     shadow: SpriteVisual,
+    shadow_cache: RefCell<Option<Rc<ShadowCache>>>,
+    shadow_corner: Cell<Option<u32>>,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
     pub content: ContainerVisual,
@@ -174,6 +306,8 @@ impl Glass {
             backdrop,
             tint,
             shadow,
+            shadow_cache: RefCell::new(None),
+            shadow_corner: Cell::new(None),
             rim,
             content,
             above,
@@ -257,12 +391,29 @@ impl Glass {
         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
-        self.shadow.SetBrush(&s.shadow)?;
+        *self.shadow_cache.borrow_mut() = Some(s.shadows.clone());
+        self.shadow_corner.set(None);
         let r = s.shadow_reach;
-        // Bias the shadow down so the bottom stays darker, but keep a little more of it above the glass.
-        let drop = (r * 0.10).round();
-        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r} + {drop}, 0)")))?)?;
-        self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)
+        self.shadow.StartAnimation(h!("Offset"), &expr(&HSTRING::from(format!("Vector3(g.px - g.w * g.ax - {r}, g.py - g.h * g.ay - {r}, 0)")))?)?;
+        self.shadow.StartAnimation(h!("Size"), &expr(&HSTRING::from(format!("Vector2(g.w + {}, g.h + {})", r * 2.0, r * 2.0)))?)?;
+        self.update_shadow(self.target())
+    }
+
+    fn update_shadow(&self, s: Shape) -> Result<()> {
+        let Some(cache) = self.shadow_cache.borrow().clone() else { return Ok(()) };
+        if cache.strength <= 0.0 || s.rect.w <= 0.0 || s.rect.h <= 0.0 {
+            self.shadow.SetIsVisible(false)?;
+            return Ok(());
+        }
+        self.shadow.SetIsVisible(true)?;
+        let corner = s.radius.min(s.rect.w / 2.0).min(s.rect.h / 2.0).max(0.0).round() as u32;
+        if self.shadow_corner.get() == Some(corner) {
+            return Ok(());
+        }
+        let brush = cache.brush(corner)?;
+        self.shadow.SetBrush(&brush)?;
+        self.shadow_corner.set(Some(corner));
+        Ok(())
     }
 
     pub fn resize_overlay(&self, w: f32, h: f32) -> Result<()> {
@@ -302,14 +453,16 @@ impl Glass {
     pub fn move_to(&self, s: Shape, spring: Option<Spring>) -> Result<()> {
         let now = Instant::now();
         let target = self.numbers(s);
-        let mut vals = self.values.borrow_mut();
-        for (i, a) in vals.iter_mut().enumerate() {
-            if a.target() == target[i] && (spring.is_some() || a.settled(now)) {
-                continue;
+        {
+            let mut vals = self.values.borrow_mut();
+            for (i, a) in vals.iter_mut().enumerate() {
+                if a.target() == target[i] && (spring.is_some() || a.settled(now)) {
+                    continue;
+                }
+                drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], spring, now)?;
             }
-            drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], spring, now)?;
         }
-        Ok(())
+        self.update_shadow(s)
     }
     /// Where it is on screen right now.
     pub fn shape(&self, now: Instant) -> Shape {
@@ -500,4 +653,48 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_is_smooth_symmetric_and_never_heavier_at_corners() {
+        let (reach, corner) = (34.0f32, 28.0f32);
+        let inset = (reach + corner) as usize;
+        let n = (inset * 2 + 2) as u32;
+        let px = shadow_pixels(n, reach, corner, 0.55);
+        assert_eq!(px.len(), (n * n * 4) as usize);
+        let alpha = |x: usize, y: usize| px[(y * n as usize + x) * 4 + 3];
+
+        // Outer border fades cleanly to transparent without clipping.
+        assert!(alpha(0, 0) <= 2);
+        assert!(alpha(inset, 0) <= 2);
+        assert!(alpha(0, inset) <= 2);
+        assert!(alpha(inset, n as usize - 1) <= 2);
+
+        // Exact horizontal symmetry across the whole texture.
+        for y in 0..n as usize {
+            for x in 0..n as usize / 2 {
+                assert_eq!(alpha(x, y), alpha(n as usize - 1 - x, y), "asymmetry at ({x}, {y})");
+            }
+        }
+
+        // Just outside the top, side, bottom edges and top-left 45° corner (r = 28).
+        let top = alpha(inset, reach as usize - 1);
+        let side = alpha(reach as usize - 1, inset);
+        let bottom = alpha(inset, n as usize - reach as usize);
+        let top_corner = alpha(41, 41);
+        assert!(top > 0 && side > top && bottom > side, "top={top}, side={side}, bottom={bottom}");
+        assert!(top_corner <= side, "corner shadow must not be heavier than straight side edge: corner={top_corner}, side={side}");
+    }
+
+    #[test]
+    fn shadow_handles_zero_corner_radius() {
+        let (reach, corner) = (20.0f32, 0.0f32);
+        let n = ((reach + corner) * 2.0) as u32 + 2;
+        let px = shadow_pixels(n, reach, corner, 1.0);
+        assert_eq!(px.len(), (n * n * 4) as usize);
+    }
 }

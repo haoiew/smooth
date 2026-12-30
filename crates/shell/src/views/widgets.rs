@@ -15,18 +15,40 @@ const TOP: usize = 6;
 const TRANSPORT: f32 = 44.0;
 const APPS_COLS: usize = 5;
 const APPS_PAD: f32 = 10.0;
+const CARD_GAP: f32 = 6.0;
+const CARD_MIN: f32 = 120.0;
+const MARGIN: f32 = 13.0;
 /// One window among those of an app.
 pub const PREVIEW: (f32, f32) = (230.0, 170.0);
+
+/// Wide enough for the window's shape at the usual preview height, without side bands.
+fn card_width(st: &State, hwnd: isize) -> f32 {
+    let Some(p) = st.previews.get(&hwnd) else { return PREVIEW.0 };
+    let shot = PREVIEW.1 - 42.0;
+    (16.0 + shot * (p.image.w as f32 / p.image.h.max(1) as f32)).clamp(CARD_MIN, PREVIEW.0)
+}
+
+fn card_widths(st: &State, list: &[&Win]) -> Vec<f32> {
+    if list.is_empty() {
+        return vec![PREVIEW.0];
+    }
+    list.iter().map(|w| card_width(st, w.hwnd)).collect()
+}
 
 pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
     let max = ctx.h - 90.0;
     match w {
         What::Weather => (400.0, 376.0),
         What::Windows(id) => {
-            let n = st.windows_on(id, ctx.monitor).len().max(1);
-            let cols = n.min(4) as f32;
+            let list = st.windows_on(id, ctx.monitor);
+            let widths = card_widths(st, &list);
+            let rows = list.len().div_ceil(4).max(1);
+            let width = widths
+                .chunks(4)
+                .map(|row| row.iter().sum::<f32>() + CARD_GAP * row.len().saturating_sub(1) as f32)
+                .fold(0.0, f32::max);
             let keys = if preview_player(st, id).is_some() { TRANSPORT } else { 0.0 };
-            (cols * 236.0 + 20.0, (n.div_ceil(4) as f32 * 176.0 + 20.0 + keys).min(max))
+            (width + 2.0 * MARGIN, (rows as f32 * 176.0 + 20.0 + keys).min(max))
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
@@ -498,14 +520,20 @@ fn app_windows(ui: &mut Ui, id: &str) {
     }
     let rows = list.len().div_ceil(4).max(1);
     let step = ((area.h - 20.0) / rows as f32).min(176.0);
-    for (n, w) in list.iter().enumerate() {
-        let r = rect(13.0 + (n % 4) as f32 * 236.0, 13.0 + (n / 4) as f32 * step, PREVIEW.0, step - 6.0);
-        let on = w.hwnd == st.active;
-        if on {
-            ui.p.fill(r, 15.0, c.accent.alpha(0.18));
+    let widths = card_widths(st, &list);
+    for (row, (items, widths)) in list.chunks(4).zip(widths.chunks(4)).enumerate() {
+        let mut x = MARGIN;
+        let y = MARGIN + row as f32 * step;
+        for (w, width) in items.iter().zip(widths) {
+            let r = rect(x, y, *width, step - 6.0);
+            let on = w.hwnd == st.active;
+            if on {
+                ui.p.fill(r, 15.0, c.accent.alpha(0.18));
+            }
+            ui.spot(r, &w.title, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
+            preview(ui, w, r, true, player);
+            x += *width + CARD_GAP;
         }
-        ui.spot(r, &w.title, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
-        preview(ui, w, r, true, player);
     }
 }
 /// The picture a window had the last time it could be seen, fitted into `r`.
@@ -632,6 +660,19 @@ mod tests {
         assert!(preview_player(&st, "Player").is_none());
         st.players[0].can_next = true;
         assert!(preview_player(&st, "Player").is_some());
+    }
+
+    #[test]
+    fn preview_cards_follow_the_shape_of_their_window() {
+        let mut st = example();
+        let ctx = Ctx { w: 1366.0, h: 768.0, monitor: 1, apps: 1 };
+        let what = What::Windows("Player".into());
+        assert_eq!(size(&st, ctx, &what).0, 256.0);
+        let image = smooth_compose::painter::Bitmap::new(305, 320, vec![0; 305 * 320 * 4]);
+        st.previews.insert(1, Preview { image, key: 1, at: std::time::Instant::now() });
+        let width = size(&st, ctx, &what).0;
+        assert!(width > 120.0 && width < 200.0, "{width}");
+        assert_eq!(width, card_width(&st, 1) + 2.0 * MARGIN);
     }
 
     #[test]

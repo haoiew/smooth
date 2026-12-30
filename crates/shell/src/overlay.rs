@@ -44,20 +44,16 @@ pub struct Cargo {
     pub to: Option<Landing>,
 }
 
-/// Which island a panel grows out of, if it does. The tray panel always floats above the bar so
-/// the status island keeps its weather, sound and clock in sight.
-pub fn grows_from(st: &State, w: &What) -> Option<Island> {
-    if st.cfg.bar.floating_panels || matches!(w, What::Quick(Quick::Tray)) {
-        None
-    } else {
-        panel_owner(w)
-    }
+/// Panels always float above the bar instead of replacing or shifting its islands.
+pub fn grows_from(_st: &State, _w: &What) -> Option<Island> {
+    None
 }
 
-/// The island that normally expands, even when the panel is set to float.
+/// The island a panel belongs to when opened without a clicked button (e.g. via a shortcut).
 pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
-        What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+        What::Home | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+        What::Start => Some(Island::Apps),
         What::Quick(_) => Some(Island::Status),
         _ => None,
     }
@@ -416,7 +412,7 @@ impl Overlay {
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
-                w if st.cfg.bar.floating_panels && panel_owner(w).is_some() => layout::popover(st, cx.ctx, p.from, s),
+                w if panel_owner(w).is_some() => layout::popover(st, cx.ctx, p.from, s),
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             }
         };
@@ -443,7 +439,7 @@ impl Overlay {
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
-                        _ => (p.from.cx(), if bottom { r.bottom() } else { r.y }),
+                        _ => (p.from.cx().clamp(r.x, r.right()), if bottom { r.bottom() } else { r.y }),
                     };
                     let time = if p.what == What::Switcher { motion.popover().mul_f32(0.6) } else { motion.popover() };
                     s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time)?;
@@ -1005,14 +1001,15 @@ mod tests {
     fn floating_panels_leave_their_islands_in_place() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
         let mut st = State::new(Default::default(), look);
-        for floating in [false, true, false] {
+        for floating in [false, true] {
             st.cfg.bar.floating_panels = floating;
-            for what in [What::Start, What::Home, What::Clips, What::Code, What::Shot, What::Update] {
-                assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Pill));
+            for what in [What::Start, What::Home, What::Clips, What::Code, What::Shot, What::Update, What::Quick(Quick::Main), What::Quick(Quick::Tray), What::Widget(Island::Github)] {
+                assert_eq!(grows_from(&st, &what), None);
             }
-            assert_eq!(grows_from(&st, &What::Quick(Quick::Main)), (!floating).then_some(Island::Status));
-            assert_eq!(grows_from(&st, &What::Widget(Island::Github)), None);
         }
+        assert_eq!(panel_owner(&What::Start), Some(Island::Apps));
+        assert_eq!(panel_owner(&What::Home), Some(Island::Pill));
+        assert_eq!(panel_owner(&What::Quick(Quick::Main)), Some(Island::Status));
     }
     #[test]
     fn the_bar_leaves_only_when_nobody_needs_it() {
